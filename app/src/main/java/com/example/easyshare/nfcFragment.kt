@@ -1,6 +1,5 @@
 package com.example.easyshare
 
-import android.content.Intent
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -21,17 +20,12 @@ private const val LINK = "link"
 class nfcFragment : Fragment() {
     // TODO: Rename and change types of parameters
     private var link: String? = null
-    private lateinit var intent: Intent
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         arguments?.let {
             link = it.getString(LINK)
         }
-        intent = Intent(context,MyHostApduService::class.java)
-        intent.putExtra("ndefMessage", link.toString())
-        requireActivity().startService(intent)
-
     }
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
@@ -51,12 +45,13 @@ class nfcFragment : Fragment() {
 
     override fun onPause() {
         super.onPause()
-        requireActivity().stopService(intent)
+        // Stop answering NFC readers when this screen is not visible
+        MyHostApduService.sharedLink = null
     }
 
     override fun onResume() {
         super.onResume()
-        requireActivity().startService(intent)
+        MyHostApduService.sharedLink = link
     }
 
     companion object {

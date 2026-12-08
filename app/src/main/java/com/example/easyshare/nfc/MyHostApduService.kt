@@ -1,292 +1,146 @@
 package com.example.easyshare.nfc
-import android.app.Service
-import android.content.Intent
+
+import android.net.Uri
 import android.nfc.NdefMessage
 import android.nfc.NdefRecord
 import android.nfc.cardemulation.HostApduService
 import android.os.Bundle
 import android.util.Log
-import java.io.UnsupportedEncodingException
-import java.math.BigInteger
 
+/**
+ * Emulates an NFC Forum Type 4 Tag that holds a single NDEF URI record.
+ * Another phone that reads it opens the link in its browser.
+ *
+ * Command flow follows the NFC Forum Type 4 Tag spec (Appendix E, mapping version 2.0):
+ * SELECT NDEF app -> SELECT CC file -> READ CC -> SELECT NDEF file -> READ NLEN -> READ data.
+ */
 class MyHostApduService : HostApduService() {
 
-    private val TAG = "HostApduService"
+    companion object {
+        private const val TAG = "HostApduService"
 
-    private val APDU_SELECT = byteArrayOf(
-        0x00.toByte(), // CLA	- Class - Class of instruction
-        0xA4.toByte(), // INS	- Instruction - Instruction code
-        0x04.toByte(), // P1	- Parameter 1 - Instruction parameter 1
-        0x00.toByte(), // P2	- Parameter 2 - Instruction parameter 2
-        0x07.toByte(), // Lc field	- Number of bytes present in the data field of the command
-        0xD2.toByte(),
-        0x76.toByte(),
-        0x00.toByte(),
-        0x00.toByte(),
-        0x85.toByte(),
-        0x01.toByte(),
-        0x01.toByte(), // NDEF Tag Application name
-        0x00.toByte(), // Le field	- Maximum number of bytes expected in the data field of the response to the command
-    )
+        /**
+         * The link that is shared. Set while the NFC screen is visible, null otherwise.
+         * Kept static because the system, not the app, binds and creates this service.
+         */
+        @Volatile
+        var sharedLink: String? = null
 
-    private val CAPABILITY_CONTAINER_OK = byteArrayOf(
-        0x00.toByte(), // CLA	- Class - Class of instruction
-        0xa4.toByte(), // INS	- Instruction - Instruction code
-        0x00.toByte(), // P1	- Parameter 1 - Instruction parameter 1
-        0x0c.toByte(), // P2	- Parameter 2 - Instruction parameter 2
-        0x02.toByte(), // Lc field	- Number of bytes present in the data field of the command
-        0xe1.toByte(),
-        0x03.toByte(), // file identifier of the CC file
-    )
+        // SELECT by name, AID D2760000850101 (NDEF Tag Application)
+        private val SELECT_NDEF_APP = byteArrayOf(
+            0x00, 0xA4.toByte(), 0x04, 0x00, 0x07,
+            0xD2.toByte(), 0x76, 0x00, 0x00, 0x85.toByte(), 0x01, 0x01,
+        )
 
-    private val READ_CAPABILITY_CONTAINER = byteArrayOf(
-        0x00.toByte(), // CLA	- Class - Class of instruction
-        0xb0.toByte(), // INS	- Instruction - Instruction code
-        0x00.toByte(), // P1	- Parameter 1 - Instruction parameter 1
-        0x00.toByte(), // P2	- Parameter 2 - Instruction parameter 2
-        0x0f.toByte(), // Lc field	- Number of bytes present in the data field of the command
-    )
+        private val CC_FILE_ID = byteArrayOf(0xE1.toByte(), 0x03)
+        private val NDEF_FILE_ID = byteArrayOf(0xE1.toByte(), 0x04)
 
-    // In the scenario that we have done a CC read, the same byte[] match
-    // for ReadBinary would trigger and we don't want that in succession
-    private var READ_CAPABILITY_CONTAINER_CHECK = false
+        private const val INS_SELECT: Byte = 0xA4.toByte()
+        private const val INS_READ_BINARY: Byte = 0xB0.toByte()
 
-    private val READ_CAPABILITY_CONTAINER_RESPONSE = byteArrayOf(
-        0x00.toByte(), 0x11.toByte(), // CCLEN length of the CC file
-        0x20.toByte(), // Mapping Version 2.0
-        0xFF.toByte(), 0xFF.toByte(), // MLe maximum
-        0xFF.toByte(), 0xFF.toByte(), // MLc maximum
-        0x04.toByte(), // T field of the NDEF File Control TLV
-        0x06.toByte(), // L field of the NDEF File Control TLV
-        0xE1.toByte(), 0x04.toByte(), // File Identifier of NDEF file
-        0xFF.toByte(), 0xFE.toByte(), // Maximum NDEF file size of 65534 bytes
-        0x00.toByte(), // Read access without any security
-        0xFF.toByte(), // Write access without any security
-        0x90.toByte(), 0x00.toByte(), // A_OKAY
-    )
+        private val CC_FILE = byteArrayOf(
+            0x00, 0x0F, // CCLEN: 15 bytes
+            0x20, // Mapping version 2.0
+            0x00, 0xFF.toByte(), // MLe: max R-APDU data size
+            0x00, 0xFF.toByte(), // MLc: max C-APDU data size
+            0x04, // T: NDEF File Control TLV
+            0x06, // L
+            0xE1.toByte(), 0x04, // NDEF file ID
+            0x7F, 0xFF.toByte(), // Max NDEF file size
+            0x00, // Read access: granted
+            0xFF.toByte(), // Write access: none
+        )
 
-    private val NDEF_SELECT_OK = byteArrayOf(
-        0x00.toByte(), // CLA	- Class - Class of instruction
-        0xa4.toByte(), // Instruction byte (INS) for Select command
-        0x00.toByte(), // Parameter byte (P1), select by identifier
-        0x0c.toByte(), // Parameter byte (P1), select by identifier
-        0x02.toByte(), // Lc field	- Number of bytes present in the data field of the command
-        0xE1.toByte(),
-        0x04.toByte(), // file identifier of the NDEF file retrieved from the CC file
-    )
-
-    private val NDEF_READ_BINARY = byteArrayOf(
-        0x00.toByte(), // Class byte (CLA)
-        0xb0.toByte(), // Instruction byte (INS) for ReadBinary command
-    )
-
-    private val NDEF_READ_BINARY_NLEN = byteArrayOf(
-        0x00.toByte(), // Class byte (CLA)
-        0xb0.toByte(), // Instruction byte (INS) for ReadBinary command
-        0x00.toByte(),
-        0x00.toByte(), // Parameter byte (P1, P2), offset inside the CC file
-        0x02.toByte(), // Le field
-    )
-
-    private val A_OKAY = byteArrayOf(
-        0x90.toByte(), // SW1	Status byte 1 - Command processing status
-        0x00.toByte(), // SW2	Status byte 2 - Command processing qualifier
-    )
-
-    private val A_ERROR = byteArrayOf(
-        0x6A.toByte(), // SW1	Status byte 1 - Command processing status
-        0x82.toByte(), // SW2	Status byte 2 - Command processing qualifier
-    )
-
-    private val NDEF_ID = byteArrayOf(0xE1.toByte(), 0x04.toByte())
-
-    private var NDEF_URI = NdefMessage(createTextRecord("en", "Hello", NDEF_ID))
-    private var NDEF_URI_BYTES = NDEF_URI.toByteArray()
-    private var NDEF_URI_LEN = fillByteArrayToFixedDimension(
-        BigInteger.valueOf(NDEF_URI_BYTES.size.toLong()).toByteArray(),
-        2,
-    )
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.hasExtra("ndefMessage")!!) {
-            NDEF_URI =
-                NdefMessage(createTextRecord("en", intent.getStringExtra("ndefMessage")!!, NDEF_ID))
-
-            NDEF_URI_BYTES = NDEF_URI.toByteArray()
-            NDEF_URI_LEN = fillByteArrayToFixedDimension(
-                BigInteger.valueOf(NDEF_URI_BYTES.size.toLong()).toByteArray(),
-                2,
-            )
-        }
-
-        Log.i(TAG, "onStartCommand() | NDEF$NDEF_URI")
-
-        return Service.START_STICKY
+        private val SW_OK = byteArrayOf(0x90.toByte(), 0x00)
+        private val SW_FILE_NOT_FOUND = byteArrayOf(0x6A, 0x82.toByte())
+        private val SW_WRONG_PARAMS = byteArrayOf(0x6B, 0x00)
+        private val SW_INS_NOT_SUPPORTED = byteArrayOf(0x6D, 0x00)
     }
 
+    private enum class Selected { NONE, APP, CC, NDEF }
+
+    private var selected = Selected.NONE
+    private var ndefFile: ByteArray = ByteArray(0)
+
     override fun processCommandApdu(commandApdu: ByteArray, extras: Bundle?): ByteArray {
-        //
-        // The following flow is based on Appendix E "Example of Mapping Version 2.0 Command Flow"
-        // in the NFC Forum specification
-        //
-        Log.i(TAG, "processCommandApdu() | incoming commandApdu: " + commandApdu.toHex())
+        Log.i(TAG, "processCommandApdu() | incoming: " + commandApdu.toHex())
 
-        //
-        // First command: NDEF Tag Application select (Section 5.5.2 in NFC Forum spec)
-        //
-        if (APDU_SELECT.contentEquals(commandApdu)) {
-            Log.i(TAG, "APDU_SELECT triggered. Our Response: " + A_OKAY.toHex())
-            return A_OKAY
+        if (commandApdu.size < 4) return SW_INS_NOT_SUPPORTED
+
+        val ins = commandApdu[1]
+        val p1 = commandApdu[2].toInt() and 0xFF
+        val p2 = commandApdu[3].toInt() and 0xFF
+
+        return when (ins) {
+            INS_SELECT -> handleSelect(commandApdu, p1)
+            INS_READ_BINARY -> handleReadBinary(commandApdu, (p1 shl 8) or p2)
+            else -> SW_INS_NOT_SUPPORTED
+        }
+    }
+
+    private fun handleSelect(apdu: ByteArray, p1: Int): ByteArray {
+        // SELECT by AID (some readers omit the trailing Le byte, so compare the prefix)
+        if (p1 == 0x04) {
+            if (apdu.size >= SELECT_NDEF_APP.size &&
+                apdu.copyOfRange(0, SELECT_NDEF_APP.size).contentEquals(SELECT_NDEF_APP)
+            ) {
+                val link = sharedLink
+                if (link.isNullOrBlank()) {
+                    selected = Selected.NONE
+                    return SW_FILE_NOT_FOUND
+                }
+                ndefFile = buildNdefFile(link)
+                selected = Selected.APP
+                return SW_OK
+            }
+            selected = Selected.NONE
+            return SW_FILE_NOT_FOUND
         }
 
-        //
-        // Second command: Capability Container select (Section 5.5.3 in NFC Forum spec)
-        //
-        if (CAPABILITY_CONTAINER_OK.contentEquals(commandApdu)) {
-            Log.i(TAG, "CAPABILITY_CONTAINER_OK triggered. Our Response: " + A_OKAY.toHex())
-            return A_OKAY
+        // SELECT by file ID
+        if (p1 == 0x00 && selected != Selected.NONE && apdu.size >= 7) {
+            val fileId = apdu.copyOfRange(5, 7)
+            return when {
+                fileId.contentEquals(CC_FILE_ID) -> { selected = Selected.CC; SW_OK }
+                fileId.contentEquals(NDEF_FILE_ID) -> { selected = Selected.NDEF; SW_OK }
+                else -> SW_FILE_NOT_FOUND
+            }
         }
+        return SW_FILE_NOT_FOUND
+    }
 
-        //
-        // Third command: ReadBinary data from CC file (Section 5.5.4 in NFC Forum spec)
-        //
-        if (READ_CAPABILITY_CONTAINER.contentEquals(commandApdu) && !READ_CAPABILITY_CONTAINER_CHECK
-        ) {
-            Log.i(
-                TAG,
-                "READ_CAPABILITY_CONTAINER triggered. Our Response: " + READ_CAPABILITY_CONTAINER_RESPONSE.toHex(),
-            )
-            READ_CAPABILITY_CONTAINER_CHECK = true
-            return READ_CAPABILITY_CONTAINER_RESPONSE
+    private fun handleReadBinary(apdu: ByteArray, offset: Int): ByteArray {
+        val file = when (selected) {
+            Selected.CC -> CC_FILE
+            Selected.NDEF -> ndefFile
+            else -> return SW_FILE_NOT_FOUND
         }
+        if (offset > file.size) return SW_WRONG_PARAMS
 
-        //
-        // Fourth command: NDEF Select command (Section 5.5.5 in NFC Forum spec)
-        //
-        if (NDEF_SELECT_OK.contentEquals(commandApdu)) {
-            Log.i(TAG, "NDEF_SELECT_OK triggered. Our Response: " + A_OKAY.toHex())
-            return A_OKAY
-        }
+        // Le of 0x00 (or absent) means "up to 256 bytes"
+        var le = if (apdu.size >= 5) apdu[4].toInt() and 0xFF else 0
+        if (le == 0) le = 256
 
-        if (NDEF_READ_BINARY_NLEN.contentEquals(commandApdu)) {
-            // Build our response
-            val response = ByteArray(NDEF_URI_LEN.size + A_OKAY.size)
-            System.arraycopy(NDEF_URI_LEN, 0, response, 0, NDEF_URI_LEN.size)
-            System.arraycopy(A_OKAY, 0, response, NDEF_URI_LEN.size, A_OKAY.size)
+        val end = minOf(file.size, offset + le)
+        return file.copyOfRange(offset, end) + SW_OK
+    }
 
-            Log.i(TAG, "NDEF_READ_BINARY_NLEN triggered. Our Response: " + response.toHex())
+    /** NDEF file contents: 2-byte NLEN followed by the NDEF message. */
+    private fun buildNdefFile(link: String): ByteArray {
+        val message = NdefMessage(NdefRecord.createUri(Uri.parse(normalizeLink(link)))).toByteArray()
+        val nlen = byteArrayOf((message.size shr 8 and 0xFF).toByte(), (message.size and 0xFF).toByte())
+        return nlen + message
+    }
 
-            READ_CAPABILITY_CONTAINER_CHECK = false
-            return response
-        }
-
-        if (commandApdu.sliceArray(0..1).contentEquals(NDEF_READ_BINARY)) {
-            val offset = commandApdu.sliceArray(2..3).toHex().toInt(16)
-            val length = commandApdu.sliceArray(4..4).toHex().toInt(16)
-
-            val fullResponse = ByteArray(NDEF_URI_LEN.size + NDEF_URI_BYTES.size)
-            System.arraycopy(NDEF_URI_LEN, 0, fullResponse, 0, NDEF_URI_LEN.size)
-            System.arraycopy(
-                NDEF_URI_BYTES,
-                0,
-                fullResponse,
-                NDEF_URI_LEN.size,
-                NDEF_URI_BYTES.size,
-            )
-
-            Log.i(TAG, "NDEF_READ_BINARY triggered. Full data: " + fullResponse.toHex())
-            Log.i(TAG, "READ_BINARY - OFFSET: $offset - LEN: $length")
-
-            val slicedResponse = fullResponse.sliceArray(offset until fullResponse.size)
-
-            // Build our response
-            val realLength = if (slicedResponse.size <= length) slicedResponse.size else length
-            val response = ByteArray(realLength + A_OKAY.size)
-
-            System.arraycopy(slicedResponse, 0, response, 0, realLength)
-            System.arraycopy(A_OKAY, 0, response, realLength, A_OKAY.size)
-
-            Log.i(TAG, "NDEF_READ_BINARY triggered. Our Response: " + response.toHex())
-
-            READ_CAPABILITY_CONTAINER_CHECK = false
-            return response
-        }
-
-        //
-        // We're doing something outside our scope
-        //
-        Log.wtf(TAG, "processCommandApdu() | I don't know what's going on!!!")
-        return A_ERROR
+    private fun normalizeLink(link: String): String {
+        val trimmed = link.trim()
+        return if (Uri.parse(trimmed).scheme.isNullOrEmpty()) "https://$trimmed" else trimmed
     }
 
     override fun onDeactivated(reason: Int) {
-        Log.i(TAG, "onDeactivated() Fired! Reason: $reason")
+        Log.i(TAG, "onDeactivated() reason: $reason")
+        selected = Selected.NONE
     }
 
-    private val HEX_CHARS = "0123456789ABCDEF".toCharArray()
-
-    private fun ByteArray.toHex(): String {
-        val result = StringBuffer()
-
-        forEach {
-            val octet = it.toInt()
-            val firstIndex = (octet and 0xF0).ushr(4)
-            val secondIndex = octet and 0x0F
-            result.append(HEX_CHARS[firstIndex])
-            result.append(HEX_CHARS[secondIndex])
-        }
-
-        return result.toString()
-    }
-
-    fun String.hexStringToByteArray(): ByteArray {
-        val result = ByteArray(length / 2)
-
-        for (i in indices step 2) {
-            val firstIndex = HEX_CHARS.indexOf(this[i])
-            val secondIndex = HEX_CHARS.indexOf(this[i + 1])
-
-            val octet = firstIndex.shl(4).or(secondIndex)
-            result[i.shr(1)] = octet.toByte()
-        }
-
-        return result
-    }
-
-    private fun createTextRecord(language: String, text: String, id: ByteArray): NdefRecord {
-        val languageBytes: ByteArray
-        val textBytes: ByteArray
-        try {
-            languageBytes = language.toByteArray(charset("US-ASCII"))
-            textBytes = text.toByteArray(charset("UTF-8"))
-        } catch (e: UnsupportedEncodingException) {
-            throw AssertionError(e)
-        }
-
-        val recordPayload = ByteArray(1 + (languageBytes.size and 0x03F) + textBytes.size)
-
-        recordPayload[0] = (languageBytes.size and 0x03F).toByte()
-        System.arraycopy(languageBytes, 0, recordPayload, 1, languageBytes.size and 0x03F)
-        System.arraycopy(
-            textBytes,
-            0,
-            recordPayload,
-            1 + (languageBytes.size and 0x03F),
-            textBytes.size,
-        )
-
-        return NdefRecord(NdefRecord.TNF_WELL_KNOWN, NdefRecord.RTD_TEXT, id, recordPayload)
-    }
-
-    private fun fillByteArrayToFixedDimension(array: ByteArray, fixedSize: Int): ByteArray {
-        if (array.size == fixedSize) {
-            return array
-        }
-
-        val start = byteArrayOf(0x00.toByte())
-        val filledArray = ByteArray(start.size + array.size)
-        System.arraycopy(start, 0, filledArray, 0, start.size)
-        System.arraycopy(array, 0, filledArray, start.size, array.size)
-        return fillByteArrayToFixedDimension(filledArray, fixedSize)
-    }
+    private fun ByteArray.toHex(): String = joinToString("") { "%02X".format(it) }
 }
